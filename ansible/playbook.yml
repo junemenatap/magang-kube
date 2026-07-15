@@ -1,0 +1,163 @@
+---
+- name: Set up minikube (none driver, containerd runtime) on Debian 11
+  hosts: gcp_servers
+  become: true
+  vars:
+    kubectl_version: "v1.30.3"
+    minikube_version: "v1.33.1"
+    crictl_version: "v1.30.0"
+    cni_plugin_version: "v1.9.1"
+    containerd_version: "1.7.34"
+    runc_version: "v1.2.9"
+
+  tasks:
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install base prerequisites for the 'none' driver
+      ansible.builtin.apt:
+        name:
+          - conntrack
+          - socat
+          - ebtables
+          - ethtool
+          - curl
+          - ca-certificates
+          - gnupg
+          - apt-transport-https
+        state: present
+
+    # --- Container runtime: containerd (no Docker) ---
+    # NOTE: Debian 11's apt package ships containerd 1.4.12, which predates
+    # CRI v1 API support and breaks crictl/minikube (only speaks v1alpha2).
+    # Installing the current upstream binary release instead.
+
+    - name: Remove any apt-installed containerd (too old, CRI v1alpha2 only)
+      ansible.builtin.apt:
+        name: containerd
+        state: absent
+
+    - name: Download containerd binary release
+      ansible.builtin.get_url:
+        url: "https://github.com/containerd/containerd/releases/download/v{{ containerd_version }}/containerd-{{ containerd_version }}-linux-amd64.tar.gz"
+        dest: /tmp/containerd.tar.gz
+        mode: "0644"
+
+    - name: Extract containerd to /usr/local
+      ansible.builtin.unarchive:
+        src: /tmp/containerd.tar.gz
+        dest: /usr/local
+        remote_src: true
+
+    - name: Download runc binary
+      ansible.builtin.get_url:
+        url: "https://github.com/opencontainers/runc/releases/download/{{ runc_version }}/runc.amd64"
+        dest: /usr/local/sbin/runc
+        mode: "0755"
+
+    - name: Install containerd systemd unit
+      ansible.builtin.get_url:
+        url: "https://raw.githubusercontent.com/containerd/containerd/main/containerd.service"
+        dest: /etc/systemd/system/containerd.service
+        mode: "0644"
+
+    - name: Create /etc/containerd directory
+      ansible.builtin.file:
+        path: /etc/containerd
+        state: directory
+        mode: "0755"
+
+    - name: Generate default containerd config
+      ansible.builtin.shell: /usr/local/bin/containerd config default > /etc/containerd/config.toml
+      args:
+        creates: /etc/containerd/config.toml
+
+    - name: Enable SystemdCgroup in containerd config
+      ansible.builtin.replace:
+        path: /etc/containerd/config.toml
+        regexp: 'SystemdCgroup = false'
+        replace: 'SystemdCgroup = true'
+
+    - name: Reload systemd, enable and restart containerd
+      ansible.builtin.systemd:
+        name: containerd
+        state: restarted
+        enabled: true
+        daemon_reload: true
+
+    # --- crictl (talks to containerd's CRI socket) ---
+
+    - name: Download crictl
+      ansible.builtin.get_url:
+        url: "https://github.com/kubernetes-sigs/cri-tools/releases/download/{{ crictl_version }}/crictl-{{ crictl_version }}-linux-amd64.tar.gz"
+        dest: /tmp/crictl.tar.gz
+        mode: "0644"
+
+    - name: Extract crictl to /usr/local/bin
+      ansible.builtin.unarchive:
+        src: /tmp/crictl.tar.gz
+        dest: /usr/local/bin
+        remote_src: true
+
+    - name: Point crictl at the containerd socket
+      ansible.builtin.copy:
+        dest: /etc/crictl.yaml
+        content: |
+          runtime-endpoint: unix:///run/containerd/containerd.sock
+          image-endpoint: unix:///run/containerd/containerd.sock
+          timeout: 10
+          debug: false
+        mode: "0644"
+
+    # --- kubectl ---
+
+    - name: Download kubectl
+      ansible.builtin.get_url:
+        url: "https://dl.k8s.io/release/{{ kubectl_version }}/bin/linux/amd64/kubectl"
+        dest: /usr/local/bin/kubectl
+        mode: "0755"
+
+    # --- CNI plugins (required for 'none' driver on Kubernetes 1.24+) ---
+
+    - name: Download containernetworking-plugins
+      ansible.builtin.get_url:
+        url: "https://github.com/containernetworking/plugins/releases/download/{{ cni_plugin_version }}/cni-plugins-linux-amd64-{{ cni_plugin_version }}.tgz"
+        dest: /tmp/cni-plugins.tgz
+        mode: "0644"
+
+    - name: Create /opt/cni/bin
+      ansible.builtin.file:
+        path: /opt/cni/bin
+        state: directory
+        mode: "0755"
+
+    - name: Extract CNI plugins to /opt/cni/bin
+      ansible.builtin.unarchive:
+        src: /tmp/cni-plugins.tgz
+        dest: /opt/cni/bin
+        remote_src: true
+
+    # --- minikube ---
+
+    - name: Download minikube binary
+      ansible.builtin.get_url:
+        url: "https://storage.googleapis.com/minikube/releases/{{ minikube_version }}/minikube-linux-amd64"
+        dest: /usr/local/bin/minikube
+        mode: "0755"
+
+    - name: Stub out a 'docker' binary to satisfy minikube's none-driver precheck bug
+      ansible.builtin.copy:
+        dest: /usr/local/bin/docker
+        content: |
+          #!/bin/sh
+          exit 0
+        mode: "0755"
+
+    - name: Start minikube with the none driver and containerd runtime
+      ansible.builtin.command: minikube start --driver=none --container-runtime=containerd
+      environment:
+        CHANGE_MINIKUBE_NONE_USER: "true"
+      register: minikube_start
+      changed_when: "'Done' in minikube_start.stdout or minikube_start.rc == 0"
